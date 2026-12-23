@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.os.PowerManager
 import java.security.KeyStore
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -32,6 +33,7 @@ import org.mockito.kotlin.never
 import org.mockito.kotlin.same
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
+import org.mockito.kotlin.whenever
 import org.owntracks.android.data.repos.EndpointStateRepo
 import org.owntracks.android.model.Parser
 import org.owntracks.android.preferences.Preferences
@@ -272,5 +274,37 @@ class MqttKeepaliveLivenessTest {
     endpoint.deactivate()
     endpoint.mqttCallback.connectionLost(java.io.IOException("gone"))
     verify(scheduler, never()).scheduleMqttReconnect()
+  }
+
+  // --- choice of ping sender ---
+
+  private fun usesAlarms(sdkInt: Int, powerManager: PowerManager?) =
+      MQTTMessageProcessorEndpoint.shouldUseAlarmPingSender(
+          alarmManager,
+          powerManager,
+          "org.owntracks.android",
+          sdkInt,
+      )
+
+  private fun powerManager(exempt: Boolean): PowerManager = mock {
+    on { isIgnoringBatteryOptimizations("org.owntracks.android") } doReturn exempt
+  }
+
+  @Test
+  fun `before Android 12 the keepalive uses alarms only when exempt from battery optimisation`() {
+    listOf(24, 30).forEach {
+      assertTrue(usesAlarms(it, powerManager(exempt = true)))
+      assertFalse(usesAlarms(it, powerManager(exempt = false)))
+      assertFalse(usesAlarms(it, null))
+    }
+    // Doesn't exist on these versions, so calling it would crash
+    verify(alarmManager, never()).canScheduleExactAlarms()
+  }
+
+  @Test
+  fun `from Android 12 the keepalive uses alarms when the system allows exact ones`() {
+    whenever(alarmManager.canScheduleExactAlarms()).thenReturn(true, false)
+    assertTrue(usesAlarms(31, powerManager(exempt = false)))
+    assertFalse(usesAlarms(31, powerManager(exempt = true)))
   }
 }

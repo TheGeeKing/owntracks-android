@@ -56,8 +56,8 @@ class AlarmPingSender(
     }
   }
 
-  // We're not going to be even instantiated unless we can schedule exact alarms, ie the user has
-  // explicitly white-listed us.
+  // We're not going to be even instantiated unless the user has explicitly white-listed us. From
+  // Android 12 that's what allows exact alarms, before that they need no permission.
   @SuppressLint("MissingPermission")
   override fun schedule(delayInMilliseconds: Long) {
     Timber.v("MQTT keepalive scheduled in ${delayInMilliseconds.milliseconds}")

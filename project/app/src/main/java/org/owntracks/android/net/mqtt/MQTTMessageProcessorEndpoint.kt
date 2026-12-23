@@ -1,11 +1,13 @@
 package org.owntracks.android.net.mqtt
 
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
@@ -501,8 +503,11 @@ class MQTTMessageProcessorEndpoint(
             val executorService = ScheduledThreadPoolExecutor(8)
             val pingSender =
                 if (
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                        alarmManager.canScheduleExactAlarms()
+                    shouldUseAlarmPingSender(
+                        alarmManager,
+                        applicationContext.getSystemService<PowerManager>(),
+                        applicationContext.packageName,
+                    )
                 ) {
                   AlarmPingSender(applicationContext)
                 } else {
@@ -705,6 +710,27 @@ class MQTTMessageProcessorEndpoint(
   class NotConnectedException : Exception()
 
   companion object {
+    /**
+     * Whether the keepalive can be driven by exact alarms, which also fire while the device sleeps.
+     *
+     * From Android 12 the system decides, and as we don't hold SCHEDULE_EXACT_ALARM that comes down
+     * to being exempt from battery optimisation. Before that exact alarms need no permission, so
+     * apply the same rule here: only users who exempted the app have opted in to the extra
+     * wake-ups.
+     */
+    @SuppressLint("NewApi") // Lint can't see that sdkInt guards the call
+    internal fun shouldUseAlarmPingSender(
+        alarmManager: AlarmManager,
+        powerManager: PowerManager?,
+        packageName: String,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): Boolean =
+        if (sdkInt >= Build.VERSION_CODES.S) {
+          alarmManager.canScheduleExactAlarms()
+        } else {
+          powerManager?.isIgnoringBatteryOptimizations(packageName) == true
+        }
+
     /** Bounded so the watchdog cannot be parked indefinitely on an unresponsive broker. */
     private val PING_CHECK_TIMEOUT = 10.seconds
 
