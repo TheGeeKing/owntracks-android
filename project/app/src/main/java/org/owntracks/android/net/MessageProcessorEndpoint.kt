@@ -20,5 +20,8 @@ internal constructor(val messageProcessor: MessageProcessor) : OutgoingMessagePr
 
   class NotReadyException : Exception()
 
+  /** The server was reached and refused this particular message, so resending it can't help. */
+  class MessageRejectedException(message: String) : Exception(message)
+
   class OutgoingMessageSendingException internal constructor(e: Exception?) : Exception(e)
 }

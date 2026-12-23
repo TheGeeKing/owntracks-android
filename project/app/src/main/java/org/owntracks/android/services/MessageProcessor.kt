@@ -40,6 +40,7 @@ import org.owntracks.android.model.messages.MessageBase
 import org.owntracks.android.model.messages.MessageCard
 import org.owntracks.android.model.messages.MessageClear
 import org.owntracks.android.model.messages.MessageCmd
+import org.owntracks.android.model.messages.MessageId
 import org.owntracks.android.model.messages.MessageLocation
 import org.owntracks.android.model.messages.MessageTransition
 import org.owntracks.android.model.messages.MessageUnknown
@@ -84,7 +85,7 @@ constructor(
     private val mqttConnectionIdlingResource: SimpleIdlingResource,
     private val outgoingQueue: AsyncDeQueue,
 ) : Preferences.OnPreferenceChangeListener {
-  private var messageProcessorEndpoint: MessageProcessorEndpoint? = null
+  internal var messageProcessorEndpoint: MessageProcessorEndpoint? = null
   private val queueInitJob: Job =
       scope.launch(ioDispatcher) {
         outgoingQueue.initialize(applicationContext.filesDir)
@@ -346,8 +347,7 @@ constructor(
 
     data object PermanentFailure : LastMessageStatus()
 
-    data class RetryableFailure(val numberOfRetries: Int, val nextTimeWaitFor: Duration) :
-        LastMessageStatus()
+    data class RetryableFailure(val nextTimeWaitFor: Duration) : LastMessageStatus()
   }
 
   private val outboundMessageQueueMutex = Mutex(false)
@@ -360,22 +360,22 @@ constructor(
       try {
         Timber.d("Starting outbound message loop.")
         var lastMessageStatus: LastMessageStatus = LastMessageStatus.Success
-        var retriesToGo = 0
-        var retryWait: Duration
+        var retryWait = SEND_FAILURE_BACKOFF_INITIAL_WAIT
+        // Only a server refusing a message uses up its retries. Being offline, or any other failure
+        // that may clear up by itself, must never cost us a message.
+        var rejectedMessageId: MessageId? = null
+        var rejectedRetriesToGo = 0
         while (true) {
           try {
             // Suspends efficiently until a message is available - no polling
             val message: MessageBase = outgoingQueue.awaitMessage()
             Timber.d("Taken message off queue: $message")
-            // reset the retry logic if the last message succeeded
-            if (
-                lastMessageStatus is LastMessageStatus.Success ||
-                    lastMessageStatus is LastMessageStatus.PermanentFailure
-            ) {
-              retriesToGo = message.numberOfRetries
-              retryWait = SEND_FAILURE_BACKOFF_INITIAL_WAIT
-            } else {
-              retryWait = (lastMessageStatus as LastMessageStatus.RetryableFailure).nextTimeWaitFor
+            when (val status = lastMessageStatus) {
+              // reset the retry logic if the last message succeeded
+              is LastMessageStatus.Success -> retryWait = SEND_FAILURE_BACKOFF_INITIAL_WAIT
+              is LastMessageStatus.RetryableFailure -> retryWait = status.nextTimeWaitFor
+              // Keep backing off until something succeeds, as the server may be refusing everything
+              is LastMessageStatus.PermanentFailure -> {}
             }
             // Let's try to send the message
             try {
@@ -385,10 +385,7 @@ constructor(
                   reQueueMessage(message)
                   resendDelayWait(SEND_FAILURE_NOT_READY_WAIT)
                   lastMessageStatus =
-                      LastMessageStatus.RetryableFailure(
-                          message.numberOfRetries,
-                          SEND_FAILURE_BACKOFF_INITIAL_WAIT,
-                      )
+                      LastMessageStatus.RetryableFailure(SEND_FAILURE_BACKOFF_INITIAL_WAIT)
                 } else {
                   it.sendMessage(message).exceptionOrNull()?.run {
                     when (this) {
@@ -397,10 +394,7 @@ constructor(
                         reQueueMessage(message)
                         resendDelayWait(SEND_FAILURE_NOT_READY_WAIT)
                         lastMessageStatus =
-                            LastMessageStatus.RetryableFailure(
-                                message.numberOfRetries,
-                                SEND_FAILURE_BACKOFF_INITIAL_WAIT,
-                            )
+                            LastMessageStatus.RetryableFailure(SEND_FAILURE_BACKOFF_INITIAL_WAIT)
                       }
 
                       is MessageProcessorEndpoint.OutgoingMessageSendingException,
@@ -408,27 +402,34 @@ constructor(
                       is MQTTMessageProcessorEndpoint.NotConnectedException -> {
                         when (this) {
                           is MessageProcessorEndpoint.OutgoingMessageSendingException ->
-                              Timber.w(this, "Error sending message $message. Re-queueing")
+                              Timber.w(this, "Error sending message $message")
                           is ConfigurationIncompleteException ->
-                              Timber.e("Configuration incomplete for message $message. Re-queueing")
+                              Timber.e("Configuration incomplete for message $message")
                           is MQTTMessageProcessorEndpoint.NotConnectedException ->
-                              Timber.w("MQTT not connected for message $message. Re-queueing")
+                              Timber.w("MQTT not connected for message $message")
                         }
-                        reQueueMessage(message)
-                        resendDelayWait(retryWait)
-
-                        lastMessageStatus =
-                            if (retriesToGo <= 0) {
-                              Timber.e("Ran out of retries for sending. Dropping message")
-                              LastMessageStatus.PermanentFailure
-                            } else {
+                        val rejected = cause is MessageProcessorEndpoint.MessageRejectedException
+                        if (rejected && message.messageId != rejectedMessageId) {
+                          rejectedMessageId = message.messageId
+                          rejectedRetriesToGo =
+                              message.numberOfRetries.coerceAtMost(MAX_REJECTED_RETRIES)
+                        }
+                        if (rejected && rejectedRetriesToGo <= 0) {
+                          Timber.e("Ran out of retries for sending. Dropping message $message")
+                          rejectedMessageId = null
+                          lastMessageStatus = LastMessageStatus.PermanentFailure
+                        } else {
+                          if (rejected) rejectedRetriesToGo--
+                          Timber.d("Re-queueing message $message")
+                          reQueueMessage(message)
+                          resendDelayWait(retryWait)
+                          lastMessageStatus =
                               LastMessageStatus.RetryableFailure(
-                                  retriesToGo - 1,
                                   (retryWait * 2).coerceAtMost(SEND_FAILURE_BACKOFF_MAX_WAIT).also {
                                     Timber.v("Increasing failure retry wait to $it")
                                   },
                               )
-                            }
+                        }
                       }
 
                       else -> {
@@ -440,6 +441,7 @@ constructor(
                       ?: run {
                         Timber.d("Message sent successfully: $message")
                         lastMessageStatus = LastMessageStatus.Success
+                        rejectedMessageId = null
                         if (message !is MessageWaypoint) {
                           messageReceivedIdlingResource.add(message)
                         }
@@ -757,5 +759,11 @@ constructor(
     private val SEND_FAILURE_NOT_READY_WAIT = 10.seconds
     private val SEND_FAILURE_BACKOFF_INITIAL_WAIT = 1.seconds
     private val SEND_FAILURE_BACKOFF_MAX_WAIT = 2.minutes
+
+    /**
+     * Caps the retries of a message the server refuses. Locations otherwise get enough of them to
+     * outlast any lack of coverage, which would block everything queued behind one for months.
+     */
+    private const val MAX_REJECTED_RETRIES = 10
   }
 }

@@ -5,11 +5,14 @@ import android.content.Intent
 import android.content.ServiceConnection
 import dagger.Lazy
 import java.io.File
+import java.io.IOException
 import java.security.KeyStore
 import java.util.Collections
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +22,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -37,8 +43,12 @@ import org.owntracks.android.data.repos.ContactsRepo
 import org.owntracks.android.data.repos.EndpointStateRepo
 import org.owntracks.android.model.Parser
 import org.owntracks.android.model.messages.MessageBase
+import org.owntracks.android.model.messages.MessageClear
 import org.owntracks.android.model.messages.MessageLocation
 import org.owntracks.android.model.messages.MessageTransition
+import org.owntracks.android.net.ConnectionConfiguration
+import org.owntracks.android.net.MessageProcessorEndpoint
+import org.owntracks.android.net.mqtt.MQTTMessageProcessorEndpoint
 import org.owntracks.android.preferences.types.ConnectionMode
 import org.owntracks.android.services.worker.Scheduler
 import org.owntracks.android.test.IdlingResourceWithData
@@ -135,7 +145,14 @@ class MessageProcessorTest {
     messageProcessor = buildMessageProcessor()
   }
 
-  private fun buildMessageProcessor(contactsRepo: ContactsRepo = mock {}) =
+  private fun buildMessageProcessor(
+      contactsRepo: ContactsRepo = mock {},
+      outgoingQueue: AsyncDeQueue = queue,
+      dispatcher: CoroutineDispatcher = testDispatcher,
+      scope: CoroutineScope = testScope,
+      outgoingQueueIdlingResource: ThresholdIdlingResourceInterface =
+          mock<ThresholdIdlingResourceInterface> { on { isIdleNow } doReturn true },
+  ) =
       MessageProcessor(
           applicationContext = applicationContext,
           contactsRepo = contactsRepo,
@@ -144,16 +161,15 @@ class MessageProcessorTest {
           parser = mock<Parser> {},
           scheduler = mock<Scheduler> {},
           endpointStateRepo = EndpointStateRepo(),
-          outgoingQueueIdlingResource =
-              mock<ThresholdIdlingResourceInterface> { on { isIdleNow } doReturn true },
+          outgoingQueueIdlingResource = outgoingQueueIdlingResource,
           importConfigurationIdlingResource = SimpleIdlingResource("import", true),
           messageReceivedIdlingResource = mock<IdlingResourceWithData<MessageBase>> {},
           caKeyStore = KeyStore.getInstance(KeyStore.getDefaultType()).also { it.load(null) },
           locationProcessorLazy = mock<Lazy<LocationProcessor>> {},
-          ioDispatcher = testDispatcher,
-          scope = testScope,
+          ioDispatcher = dispatcher,
+          scope = scope,
           mqttConnectionIdlingResource = SimpleIdlingResource("mqtt", true),
-          outgoingQueue = queue,
+          outgoingQueue = outgoingQueue,
       )
 
   /** Fails the test if no sender loop reaches [AsyncDeQueue.awaitMessage] in time. */
@@ -342,5 +358,143 @@ class MessageProcessorTest {
 
     runBlocking { withTimeoutOrNull(TIMEOUT) { while (processed.size < 2) delay(10) } }
     assertEquals(listOf("location", "transition"), processed.toList())
+  }
+
+  /**
+   * A working queue: a failed message goes back to the front, ahead of anything queued after it.
+   */
+  private class InMemoryQueue(vararg messages: MessageBase) : AsyncDeQueue {
+    override val queueSize: StateFlow<Int> = MutableStateFlow(0)
+    val messages = ArrayDeque(messages.toList())
+    private val available = Channel<Unit>(Channel.CONFLATED)
+
+    override suspend fun awaitMessage(): MessageBase {
+      while (messages.isEmpty()) available.receive()
+      return messages.removeFirst()
+    }
+
+    override suspend fun initialize(legacyStoragePath: File) {}
+
+    override suspend fun enqueue(message: MessageBase): Boolean {
+      messages.addLast(message)
+      return available.trySend(Unit).isSuccess
+    }
+
+    override suspend fun requeue(message: MessageBase): Boolean {
+      messages.addFirst(message)
+      return available.trySend(Unit).isSuccess
+    }
+
+    override suspend fun dequeue(): MessageBase? = messages.removeFirstOrNull()
+
+    override fun signalMessageAvailable() {
+      available.trySend(Unit)
+    }
+
+    override suspend fun size(): Int = messages.size
+
+    override suspend fun clear() = messages.clear()
+
+    override fun close() {}
+  }
+
+  /** Records every attempt to send, answering each with whatever [answer] returns for it. */
+  private class RecordingEndpoint(
+      messageProcessor: MessageProcessor,
+      private val answer: (message: MessageBase, attempt: Int) -> Exception?,
+  ) : MessageProcessorEndpoint(messageProcessor) {
+    val attempts = mutableListOf<MessageBase>()
+    override val modeId = ConnectionMode.HTTP
+
+    override fun activate() {}
+
+    override fun deactivate() {}
+
+    override fun getEndpointConfiguration(): ConnectionConfiguration = mock {}
+
+    override fun onFinalizeMessage(message: MessageBase) = message
+
+    override suspend fun sendMessage(message: MessageBase): Result<Unit> {
+      attempts.add(message)
+      return answer(message, attempts.size)?.let { Result.failure(it) } ?: Result.success(Unit)
+    }
+  }
+
+  private val rejection =
+      MessageProcessorEndpoint.OutgoingMessageSendingException(
+          MessageProcessorEndpoint.MessageRejectedException("HTTP request failed. Status: 400"),
+      )
+
+  /** Runs the sender loop over [messages] for long enough that nothing is left waiting to retry. */
+  private fun sendAll(
+      vararg messages: MessageBase,
+      outgoingQueueIdlingResource: ThresholdIdlingResourceInterface = mock {
+        on { isIdleNow } doReturn true
+      },
+      answer: (message: MessageBase, attempt: Int) -> Exception?,
+  ): List<MessageBase> {
+    val outgoingQueue = InMemoryQueue(*messages)
+    lateinit var endpoint: RecordingEndpoint
+    runTest {
+      val messageProcessor =
+          buildMessageProcessor(
+              outgoingQueue = outgoingQueue,
+              dispatcher = StandardTestDispatcher(testScheduler),
+              scope = backgroundScope,
+              outgoingQueueIdlingResource = outgoingQueueIdlingResource,
+          )
+      endpoint = RecordingEndpoint(messageProcessor, answer)
+      messageProcessor.messageProcessorEndpoint = endpoint
+      messageProcessor.initializeAndReconnect()
+      advanceTimeBy(1.days)
+    }
+    assertTrue("queue should have been drained", outgoingQueue.messages.isEmpty())
+    return endpoint.attempts
+  }
+
+  @Test
+  fun `a message the server keeps rejecting is dropped so that the next one gets sent`() {
+    listOf(MessageTransition(), MessageLocation()).forEach { rejected ->
+      val next = MessageTransition()
+      val attempts =
+          sendAll(rejected, next) { message, _ -> rejection.takeIf { message === rejected } }
+      assertEquals(List(11) { rejected } + next, attempts)
+    }
+  }
+
+  @Test
+  fun `a message is never dropped for a failure that may clear up`() {
+    listOf(
+            MQTTMessageProcessorEndpoint.NotConnectedException(),
+            MessageProcessorEndpoint.OutgoingMessageSendingException(IOException("offline")),
+            MessageProcessorEndpoint.OutgoingMessageSendingException(
+                Exception("HTTP request failed. Status: 503"),
+            ),
+        )
+        .forEach { failure ->
+          val attempts =
+              sendAll(MessageTransition()) { _, attempt -> failure.takeIf { attempt <= 50 } }
+          assertEquals("$failure", 51, attempts.size)
+        }
+  }
+
+  @Test
+  fun `being offline between rejections neither resets nor uses up the retries`() {
+    val offline = MQTTMessageProcessorEndpoint.NotConnectedException()
+    val attempts =
+        sendAll(MessageTransition()) { _, attempt -> if (attempt in 6..25) offline else rejection }
+    assertEquals(11 + 20, attempts.size)
+  }
+
+  @Test
+  fun `messages sharing an id each get their own retries`() {
+    assertEquals(22, sendAll(MessageClear(), MessageClear()) { _, _ -> rejection }.size)
+  }
+
+  @Test
+  fun `a dropped message is only taken off the idling resource once`() {
+    val idlingResource = mock<ThresholdIdlingResourceInterface> { on { isIdleNow } doReturn false }
+    sendAll(MessageTransition(), outgoingQueueIdlingResource = idlingResource) { _, _ -> rejection }
+    verify(idlingResource, times(1)).decrement()
   }
 }

@@ -123,7 +123,12 @@ class HttpMessageProcessorEndpoint(
         client.newCall(getRequest(configuration, message)).execute().use { response ->
           Timber.d("HTTP response received: $response")
           if (!response.isSuccessful) {
-            val httpException = Exception("HTTP request failed. Status: ${response.code}")
+            val httpException =
+                "HTTP request failed. Status: ${response.code}"
+                    .let {
+                      if (response.code in MESSAGE_REJECTED_CODES) MessageRejectedException(it)
+                      else Exception(it)
+                    }
             Timber.e("HTTP request failed. Status: ${response.code}")
             setEndpointState(
                 EndpointState.ERROR.withMessage(
@@ -302,6 +307,13 @@ class HttpMessageProcessorEndpoint(
   )
 
   companion object {
+    /**
+     * Statuses that are about the content of the message. Others, including the rest of the 4xx
+     * range, can be down to credentials, the URL or the state of the server, so the same message
+     * may well be accepted later.
+     */
+    private val MESSAGE_REJECTED_CODES = setOf(400, 413, 415, 422)
+
     // Headers according to https://github.com/owntracks/recorder#http-mode
     const val HEADER_AUTHORIZATION = "Authorization"
     const val HEADER_USERNAME = "X-Limit-U"

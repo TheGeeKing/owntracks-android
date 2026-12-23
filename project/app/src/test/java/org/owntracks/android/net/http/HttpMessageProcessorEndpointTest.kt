@@ -29,6 +29,7 @@ import org.owntracks.android.model.Parser
 import org.owntracks.android.model.messages.MessageCard
 import org.owntracks.android.model.messages.MessageCmd
 import org.owntracks.android.model.messages.MessageLocation
+import org.owntracks.android.net.MessageProcessorEndpoint
 import org.owntracks.android.preferences.Preferences
 import org.owntracks.android.preferences.types.ConnectionMode
 import org.owntracks.android.preferences.types.MqttQos
@@ -388,6 +389,35 @@ class HttpMessageProcessorEndpointTest {
     assertTrue(result.isSuccess)
     verify(messageProcessor, never()).onMessageDeliveryFailed(messageLocation)
   }
+
+  @Test
+  fun `Only statuses about the message itself are reported as the message being rejected`() =
+      runTest {
+        val endpoint =
+            HttpMessageProcessorEndpoint(
+                messageProcessor,
+                parser,
+                testPreferences,
+                application,
+                endpointStateRepo,
+                mock {},
+                this,
+                StandardTestDispatcher(testScheduler),
+            )
+        endpoint.httpClientAndConfiguration =
+            HttpMessageProcessorEndpoint.HttpClientAndConfiguration(
+                OkHttpClient(),
+                HttpConfiguration(mockWebServer.url("/owntracks/test").toString(), "", "", ""),
+            )
+        val rejected =
+            listOf(400, 401, 403, 404, 413, 415, 422, 429, 500, 503).filter { code ->
+              mockWebServer.enqueue(MockResponse().setResponseCode(code))
+              val result = endpoint.sendMessage(messageLocation)
+              assertTrue(result.isFailure)
+              result.exceptionOrNull()?.cause is MessageProcessorEndpoint.MessageRejectedException
+            }
+        assertEquals(listOf(400, 413, 415, 422), rejected)
+      }
 
   @Test
   fun `A deactivated endpoint does not overwrite the endpoint state`() = runTest {
